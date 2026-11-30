@@ -84,6 +84,7 @@ import com.Johnny.wcx.features.api.core.models.WeOfficialAccount
 import com.Johnny.wcx.features.items.chat.ConversationAggregation
 import com.Johnny.wcx.features.items.chat.ConversationGrouping
 import com.Johnny.wcx.preferences.WePrefs
+import com.Johnny.wcx.ui.utils.RequestFullScreenDialog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import kotlinx.coroutines.Dispatchers
@@ -155,14 +156,22 @@ fun BaseContactSelector(
     subtitleProvider: ((IWeContact) -> String)? = { it.wxId },
     leadingControl: @Composable (LazyItemScope.(IWeContact) -> Unit)? = null,
     trailingControl: @Composable (LazyItemScope.(IWeContact) -> Unit)? = null,
+    /**
+     * true 时把承载弹窗扩成整屏，列表能用满屏幕高度。
+     *
+     * 默认 true：联系人/群列表动辄几百项，小窗一次只能看到几行（用户反馈转发等入口
+     * 选择器不是全屏）。需要小窗的特例显式传 false。
+     */
+    fullScreen: Boolean = true,
     onItemClick: (IWeContact) -> Unit,
     onSelectAll: ((List<IWeContact>) -> Unit)? = null,
     onDeselectAll: ((List<IWeContact>) -> Unit)? = null,
     onInvertSelection: ((List<IWeContact>) -> Unit)? = null,
-    fullScreen: Boolean = true,
     /** 搜索框下方的提示文案(例如「可多选」说明); 为空则不显示 */
     hintText: String? = null
 ) {
+    if (fullScreen) RequestFullScreenDialog()
+
     val context = LocalContext.current
     val localizedContext = LocalContext.current
     val currentLocalizedContext = rememberUpdatedState(localizedContext)
@@ -298,7 +307,9 @@ fun BaseContactSelector(
     var selectedAggregationId by remember { mutableStateOf<String?>(null) }
     var selectedGroupingId by remember { mutableStateOf<String?>(null) }
 
-    var filtersExpanded by remember { mutableStateOf(true) }
+    // 默认折叠：筛选胶囊/标签/排序/批量操作默认收起，只留搜索框与箭头，
+    // 列表能多吃下十几行（用户反馈：小窗里只能看到几个人）。
+    var filtersExpanded by remember { mutableStateOf(false) }
 
     var sortMode by remember { mutableStateOf(SortMode.ALPHABETICAL) }
     var sortReversed by remember { mutableStateOf(false) }
@@ -496,7 +507,7 @@ fun BaseContactSelector(
         modifier = modifier
             .fillMaxWidth()
             .fillMaxHeight(),
-        fullScreen = fullScreen,
+        fillHeight = fullScreen,
         title = { Text(title) },
         text = {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -963,6 +974,8 @@ fun SingleContactSelector(
     contacts: List<IWeContact>,
     initialSelectedWxId: String?,
     onDismiss: () -> Unit,
+    /** true 时整屏显示；默认 true（联系人列表需要满屏高度）。 */
+    fullScreen: Boolean = true,
     onConfirm: (String) -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -985,6 +998,7 @@ fun SingleContactSelector(
         onDismiss = onDismiss,
         onConfirm = { onConfirm(selectedWxId!!) },
         selectionKey = selectedWxId ?: "",
+        fullScreen = fullScreen,
         isSelected = { it.wxId == selectedWxId },
         leadingControl = { contact ->
             RadioButton(
@@ -1003,6 +1017,8 @@ fun ContactsSelector(
     title: String,
     contacts: List<IWeContact>,
     initialSelectedWxIds: Set<String>,
+    /** true 时把承载弹窗扩成整屏（转发选择等需要浏览长列表的场景）。默认整屏。 */
+    fullScreen: Boolean = true,
     onDismiss: () -> Unit,
     /**
      * 是否显示"可多选"提示。
@@ -1084,7 +1100,8 @@ fun ContactsSelector(
         },
         hintText = if (showMultiSelectHint) {
             "可多选：勾选多个联系人/群，可一次发送给所有选中对象"
-        } else null
+        } else null,
+        fullScreen = fullScreen,
     )
 }
 
@@ -1126,8 +1143,13 @@ private fun sortContactsByDisplayName(contacts: List<IWeContact>): List<IWeConta
  */
 private fun filterSortedContacts(sorted: List<IWeContact>, query: String): List<IWeContact> {
     if (query.isEmpty()) return sorted
-    return sorted.filter {
-        it.displayName.contains(query, ignoreCase = true) ||
-                it.wxId.contains(query, ignoreCase = true)
+    return sorted.filter { contact ->
+        contact.displayName.contains(query, ignoreCase = true) ||
+                contact.nickname.contains(query, ignoreCase = true) ||
+                contact.wxId.contains(query, ignoreCase = true) ||
+                // 备注名 / 真实微信号：用户常按这两项搜索（备注在 displayName 里带括号，
+                // 单独匹配一次更稳）；群聊/公众号模型没有这两个字段，安全跳过。
+                (contact is WeContact && contact.remarkName.contains(query, ignoreCase = true)) ||
+                (contact is WeContact && contact.customWxId.contains(query, ignoreCase = true))
     }
 }

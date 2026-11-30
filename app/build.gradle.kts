@@ -46,8 +46,9 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         // 版本号单一数据源：CI（.github/workflows/ci.yml）直接读取此处，
         // 发版时只需在此递增 versionCode / versionName
-        versionCode = 310
-        versionName = "v310"
+        // 本地发版序列自增（代码基线已升级到上游 v348）
+        versionCode = 311
+        versionName = "v311"
 
         buildConfigField("String", "COMMIT_HASH", "\"${gitHash}\"")
         buildConfigField("String", "TAG", "\"WCX\"")

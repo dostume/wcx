@@ -46,6 +46,7 @@ import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.ui.content.AlertDialogContent
 import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.DefaultColumn
+import com.Johnny.wcx.ui.content.ContactsSelector
 import com.Johnny.wcx.ui.content.SingleContactSelector
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.showComposeDialog
@@ -53,6 +54,7 @@ import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.TargetProcesses
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.getSystemService
+import com.Johnny.wcx.utils.android.showToast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -81,7 +83,7 @@ import kotlinx.serialization.json.Json
 @Feature(
     name = "自定义通知铃声",
     categories = ["通知"],
-    description = "为指定个人/群的消息、或包含指定关键词的消息设置自定义通知铃声（可选静音），不干扰微信其它通知\n• 对话规则: 某个人或群来消息时用指定铃声\n• 关键词规则: 消息正文含关键词时用指定铃声（可限定仅在某对话内生效）\n• 通过私有通知渠道改道实现, 系统通知/横幅/锁屏/免打扰行为不受影响"
+    description = "为指定个人/群的消息、或包含指定关键词的消息设置自定义通知铃声（可选静音），不干扰微信其它通知\n• 对话规则: 某个人或群来消息时用指定铃声\n• 多对象批量: 一次勾选多个个人/群，统一设置同一个铃声\n• 关键词规则: 消息正文含关键词时用指定铃声（可限定仅在某对话内生效）\n• 通过私有通知渠道改道实现, 系统通知/横幅/锁屏/免打扰行为不受影响"
 )
 object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
 
@@ -185,6 +187,36 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
 
     fun deleteRule(id: String) {
         rules = rules.filterNot { it.id == id }
+    }
+
+    /**
+     * 把一组对话统一设为同一个铃声（或统一静音）。
+     *
+     * 语义是「设置」而不是「追加」：目标对话已有的对话规则先被移除，再加入新规则，
+     * 否则同一对话会留下多条规则 —— [matchRule] 只取第一条命中的，用户改完铃声可能不生效。
+     *
+     * @param targets wxId 到显示名的映射
+     */
+    fun setConversationRules(
+        targets: List<Pair<String, String>>,
+        mode: RuleMode,
+        soundUri: String,
+    ) {
+        if (targets.isEmpty()) return
+        val ids = targets.map { it.first }.toSet()
+        val kept = rules.filterNot { it.kind == RuleKind.CONVERSATION && it.target in ids }
+        val added = targets.map { (wxId, name) ->
+            RingtoneRule(
+                id = java.util.UUID.randomUUID().toString(),
+                kind = RuleKind.CONVERSATION,
+                target = wxId,
+                targetName = name.ifBlank { wxId },
+                mode = mode,
+                soundUri = if (mode == RuleMode.RINGTONE) soundUri else "",
+            )
+        }
+        rules = kept + added
+        if (mode == RuleMode.RINGTONE) grantRingtoneReadPermission(soundUri)
     }
 
     // ─── Hook ────────────────────────────────────────────────────────────────
@@ -459,7 +491,9 @@ private fun RulesDialog(onDismiss: () -> Unit) {
 
     var showEditor by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<CustomNotificationRingtone.RingtoneRule?>(null) }
-    var showContactPicker by remember { mutableStateOf(false) }   // 新建「对话规则」选人
+    var showContactPicker by remember { mutableStateOf(false) }   // 「对话规则」多选对象
+    var pendingTargets by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var showBatchEditor by remember { mutableStateOf(false) }
 
     // 联系人列表（数据库就绪时加载；异步，避免阻塞主线程）
     var contacts by remember { mutableStateOf<List<com.Johnny.wcx.features.api.core.models.IWeContact>>(emptyList()) }
@@ -476,27 +510,46 @@ private fun RulesDialog(onDismiss: () -> Unit) {
         }
     }
 
-    // 联系人选择 → 以选中对话创建规则并进入编辑
+    // 联系人选择（可多选）→ 为所有选中对象设置同一个铃声
     if (showContactPicker) {
-        SingleContactSelector(
-            title = "选择要自定义铃声的个人/群",
+        ContactsSelector(
+            title = "选择要自定义铃声的个人/群（可多选）",
             contacts = contacts,
-            initialSelectedWxId = null,
+            initialSelectedWxIds = emptySet(),
+            showMultiSelectHint = true,
             onDismiss = { showContactPicker = false },
-            onConfirm = { wxId ->
+            onConfirm = { wxIds ->
+                if (wxIds.isEmpty()) {
+                    showToast("请至少选择一个个人/群")
+                    return@ContactsSelector
+                }
                 showContactPicker = false
-                val name = contacts.firstOrNull { it.wxId == wxId }
-                    ?.let { c ->
-                        com.Johnny.wcx.features.api.core.WeDatabaseApi.getDisplayName(c.wxId)
-                    }
-                    ?: wxId
-                editingRule = CustomNotificationRingtone.RingtoneRule(
-                    id = java.util.UUID.randomUUID().toString(),
-                    kind = CustomNotificationRingtone.RuleKind.CONVERSATION,
-                    target = wxId,
-                    targetName = name.ifBlank { wxId },
-                )
-                showEditor = true
+                pendingTargets = wxIds.map { wxId -> wxId to resolveContactName(contacts, wxId) }
+                showBatchEditor = true
+            }
+        )
+        return
+    }
+
+    // 批量铃声设置：N 个对象共用一个铃声
+    if (showBatchEditor) {
+        BatchRingtoneDialog(
+            targets = pendingTargets,
+            onRemoveTarget = { wxId ->
+                pendingTargets = pendingTargets.filterNot { it.first == wxId }
+                if (pendingTargets.isEmpty()) {
+                    showBatchEditor = false
+                }
+            },
+            onDismiss = {
+                showBatchEditor = false
+                pendingTargets = emptyList()
+            },
+            onSave = { mode, soundUri ->
+                feature.setConversationRules(pendingTargets, mode, soundUri)
+                showBatchEditor = false
+                pendingTargets = emptyList()
+                refresh()
             }
         )
         return
@@ -529,7 +582,7 @@ private fun RulesDialog(onDismiss: () -> Unit) {
         text = {
             DefaultColumn(scrollable = true) {
                 Text(
-                    "给指定个人/群的消息或包含关键词的消息设置专属铃声，其它消息不受影响。规则生效需要微信处于运行状态。",
+                    "给指定个人/群的消息或包含关键词的消息设置专属铃声，其它消息不受影响。新增对话规则时可一次勾选多个对象，统一设置同一个铃声。规则生效需要微信处于运行状态。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -552,7 +605,7 @@ private fun RulesDialog(onDismiss: () -> Unit) {
                             }
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("添加对话规则") }
+                    ) { Text("添加对话规则（可多选）") }
 
                     Button(
                         onClick = {
@@ -827,6 +880,123 @@ private fun RuleEditorDialog(
                 onClick = { onSave(cur) },
                 enabled = valid
             ) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+/** 从数据库优先解析显示名，失败回退联系人列表里的昵称，再回退 wxId。 */
+private fun resolveContactName(
+    contacts: List<com.Johnny.wcx.features.api.core.models.IWeContact>,
+    wxId: String,
+): String {
+    val fromDb = runCatching { WeDatabaseApi.getDisplayName(wxId) }.getOrNull()
+    if (!fromDb.isNullOrBlank() && fromDb != wxId) return fromDb
+    return contacts.firstOrNull { it.wxId == wxId }?.nickname?.takeIf { it.isNotBlank() } ?: wxId
+}
+
+/**
+ * 批量铃声设置：一次为多个个人/群设置同一个铃声（或统一静音）。
+ *
+ * 只负责收集「铃声效果」，目标列表由调用方持有并可随时移除 —— 用户常见诉求是
+ * 「给这一批人都设成同一个铃声」，此前只能一个一个加规则，重复劳动且容易漏。
+ */
+@Composable
+private fun BatchRingtoneDialog(
+    targets: List<Pair<String, String>>,
+    onRemoveTarget: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (CustomNotificationRingtone.RuleMode, String) -> Unit,
+) {
+    var mode by remember { mutableStateOf(CustomNotificationRingtone.RuleMode.RINGTONE) }
+    var soundUri by remember { mutableStateOf("") }
+
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = result.data
+            ?.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+        if (uri != null) {
+            soundUri = uri.toString()
+            mode = CustomNotificationRingtone.RuleMode.RINGTONE
+        }
+    }
+
+    AlertDialogContent(
+        title = { Text("为 ${targets.size} 个对象设置铃声") },
+        text = {
+            DefaultColumn(scrollable = true) {
+                Text(
+                    "以下个人/群将统一使用同一个铃声；已存在的同名对话规则会被覆盖。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                targets.forEach { (wxId, name) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        Text(
+                            name.ifBlank { wxId },
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1
+                        )
+                        TextButton(onClick = { onRemoveTarget(wxId) }) { Text("移除") }
+                    }
+                }
+
+                androidx.compose.foundation.layout.Spacer(Modifier.size(4.dp))
+                Text(
+                    "铃声效果",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        if (mode == CustomNotificationRingtone.RuleMode.SILENT) {
+                            Text("当前：静音（消息仍提示，但不响不震）", fontWeight = FontWeight.Medium)
+                        } else {
+                            val title = soundUri.takeIf { it.isNotBlank() }?.let { uri ->
+                                CustomNotificationRingtone.ringtoneTitle(uri)
+                                    ?: runCatching { Uri.parse(uri).lastPathSegment }
+                                        .getOrNull()?.takeIf { it.isNotBlank() }
+                            }
+                            Text("当前铃声：${title ?: "未选择"}", fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            mode = if (mode == CustomNotificationRingtone.RuleMode.SILENT) {
+                                CustomNotificationRingtone.RuleMode.RINGTONE
+                            } else {
+                                CustomNotificationRingtone.RuleMode.SILENT
+                            }
+                        }
+                    ) {
+                        Text(
+                            if (mode == CustomNotificationRingtone.RuleMode.SILENT) "改为铃声" else "改为静音"
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = { picker.launch(ringtonePickerIntent(soundUri.ifBlank { null })) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("选择铃声…") }
+            }
+        },
+        confirmButton = {
+            val ok = mode == CustomNotificationRingtone.RuleMode.SILENT || soundUri.isNotBlank()
+            Button(
+                onClick = { onSave(mode, soundUri) },
+                enabled = ok && targets.isNotEmpty()
+            ) { Text("保存到 ${targets.size} 个对象") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
