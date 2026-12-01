@@ -83,7 +83,7 @@ import kotlinx.serialization.json.Json
 @Feature(
     name = "自定义通知铃声",
     categories = ["通知"],
-    description = "为指定个人/群的消息、或包含指定关键词的消息设置自定义通知铃声（可选静音），不干扰微信其它通知\n• 对话规则: 某个人或群来消息时用指定铃声\n• 多对象批量: 一次勾选多个个人/群，统一设置同一个铃声\n• 关键词规则: 消息正文含关键词时用指定铃声（可限定仅在某对话内生效）\n• 通过私有通知渠道改道实现, 系统通知/横幅/锁屏/免打扰行为不受影响"
+    description = "为指定个人/群的消息、或包含指定关键词的消息设置自定义通知铃声（可选静音），不干扰微信其它通知\n• 对话规则: 某个人或群来消息时用指定铃声\n• 多对象批量: 一次勾选多个个人/群，统一设置同一个铃声\n• 关键词规则: 消息正文含关键词时用指定铃声（可限定在多个个人/群内生效）\n• 通过私有通知渠道改道实现, 系统通知/横幅/锁屏/免打扰行为不受影响"
 )
 object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
 
@@ -133,9 +133,12 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
         val kind: RuleKind = RuleKind.CONVERSATION,
         val target: String = "",          // 对话规则=wxid；关键词规则=关键词文本
         val targetName: String = "",      // 对话规则=对话昵称；关键词规则可不填
-        // 关键词规则可限定仅在某个对话内生效；空=所有对话
+        // 关键词规则可限定仅在若干对话内生效；空=所有对话。
+        // scopeWxId/scopeName 为旧版单对象字段，仅用于反序列化兼容，读取时统一迁移到列表。
         val scopeWxId: String = "",
         val scopeName: String = "",
+        val scopeWxIds: List<String> = emptyList(),
+        val scopeNames: List<String> = emptyList(),
         val mode: RuleMode = RuleMode.RINGTONE,
         val soundUri: String = "",
     ) : java.io.Serializable
@@ -164,9 +167,15 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
         get() {
             val raw = WePrefs.getString(PREFS_RULES).orEmpty()
             if (raw.isBlank()) return emptyList()
-            return runCatching { json.decodeFromString<List<RingtoneRule>>(raw) }
+            val decoded = runCatching { json.decodeFromString<List<RingtoneRule>>(raw) }
                 .onFailure { WeLogger.e(TAG, "parse rules failed", it) }
                 .getOrDefault(emptyList())
+            // 旧数据只有一个 scopeWxId；迁移到列表，避免升级后限定条件丢失
+            return decoded.map { rule ->
+                if (rule.scopeWxIds.isEmpty() && rule.scopeWxId.isNotBlank()) {
+                    rule.copy(scopeWxIds = listOf(rule.scopeWxId), scopeNames = listOf(rule.scopeName))
+                } else rule
+            }
         }
         set(value) {
             WePrefs.putString(
@@ -370,17 +379,18 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
             it.kind == RuleKind.CONVERSATION && it.target == convWxId
         }?.let { return it }
 
-        // ② 关键词规则：先限定本会话的，再全局的
+        // ② 关键词规则：先限定本会话的（可多个），再全局的
         allRules.firstOrNull {
             it.kind == RuleKind.KEYWORD &&
                 it.target.isNotBlank() &&
-                it.scopeWxId == convWxId &&
+                it.scopeWxIds.isNotEmpty() &&
+                convWxId in it.scopeWxIds &&
                 body.contains(it.target)
         }?.let { return it }
         allRules.firstOrNull {
             it.kind == RuleKind.KEYWORD &&
                 it.target.isNotBlank() &&
-                it.scopeWxId.isEmpty() &&
+                it.scopeWxIds.isEmpty() &&
                 body.contains(it.target)
         }?.let { return it }
 
@@ -680,8 +690,12 @@ private fun ruleSummaryHeadline(rule: CustomNotificationRingtone.RingtoneRule): 
     }
 
 private fun ruleSummaryBody(rule: CustomNotificationRingtone.RingtoneRule): String = buildString {
-    if (rule.kind == CustomNotificationRingtone.RuleKind.KEYWORD && rule.scopeWxId.isNotEmpty()) {
-        append("仅 ${rule.scopeName.ifBlank { rule.scopeWxId }} · ")
+    if (rule.kind == CustomNotificationRingtone.RuleKind.KEYWORD && rule.scopeWxIds.isNotEmpty()) {
+        val names = rule.scopeWxIds.mapIndexed { i, id ->
+            rule.scopeNames.getOrNull(i).takeIf { !it.isNullOrBlank() } ?: id
+        }
+        val shown = names.take(3).joinToString("、")
+        append("仅 $shown${if (names.size > 3) " 等 ${names.size} 个" else ""} · ")
     }
     if (rule.mode == CustomNotificationRingtone.RuleMode.SILENT) {
         append("静音")
@@ -725,17 +739,18 @@ private fun RuleEditorDialog(
     }
 
     if (showPickScope) {
-        SingleContactSelector(
-            title = "限定仅此对话生效（或返回取消以作用于所有对话）",
+        ContactsSelector(
+            title = "限定在这些对话中生效（可多选）",
             contacts = contacts,
-            initialSelectedWxId = cur.scopeWxId.ifEmpty { null },
+            initialSelectedWxIds = cur.scopeWxIds.toSet(),
+            showMultiSelectHint = true,
             onDismiss = { showPickScope = false },
-            onConfirm = { wxId ->
+            onConfirm = { wxIds ->
                 showPickScope = false
-                val name = contacts.firstOrNull { it.wxId == wxId }
-                    ?.let { com.Johnny.wcx.features.api.core.WeDatabaseApi.getDisplayName(it.wxId) }
-                    ?: wxId
-                cur = cur.copy(scopeWxId = wxId, scopeName = name.ifBlank { wxId })
+                cur = cur.copy(
+                    scopeWxIds = wxIds.toList(),
+                    scopeNames = wxIds.map { resolveContactName(contacts, it) },
+                )
             }
         )
         return
@@ -798,21 +813,32 @@ private fun RuleEditorDialog(
                             .clickable(enabled = contacts.isNotEmpty()) { showPickScope = true }
                             .fillMaxWidth(),
                         headlineContent = {
-                            Text(if (cur.scopeWxId.isEmpty()) "所有对话" else cur.scopeName.ifBlank { cur.scopeWxId })
+                            if (cur.scopeWxIds.isEmpty()) {
+                                Text("所有对话")
+                            } else {
+                                val shown = cur.scopeWxIds.mapIndexed { i, id ->
+                                    cur.scopeNames.getOrNull(i).takeIf { !it.isNullOrBlank() } ?: id
+                                }.take(3).joinToString("、")
+                                Text(
+                                    "仅 $shown" +
+                                        if (cur.scopeWxIds.size > 3) " 等 ${cur.scopeWxIds.size} 个" else "",
+                                    maxLines = 2
+                                )
+                            }
                         },
                         supportingContent = {
                             if (contacts.isEmpty()) {
                                 Text("联系人数据库不可用，当前作用于所有对话")
-                            } else if (cur.scopeWxId.isEmpty()) {
-                                Text("当前关键词在所有对话生效 · 点此限定个人/群")
+                            } else if (cur.scopeWxIds.isEmpty()) {
+                                Text("当前关键词在所有对话生效 · 点此限定多个个人/群")
                             } else {
-                                Text("点此更换 · 删除限定请点下方按钮")
+                                Text("点此重新选择 · 可同时限定多个对象")
                             }
                         },
                         trailingContent = {
-                            if (cur.scopeWxId.isNotEmpty()) {
+                            if (cur.scopeWxIds.isNotEmpty()) {
                                 TextButton(onClick = {
-                                    cur = cur.copy(scopeWxId = "", scopeName = "")
+                                    cur = cur.copy(scopeWxIds = emptyList(), scopeNames = emptyList())
                                 }) { Text("不限会话") }
                             }
                         }
