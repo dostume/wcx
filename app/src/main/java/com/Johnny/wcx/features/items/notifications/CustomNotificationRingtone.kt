@@ -98,7 +98,6 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
         }
     }
 
-    private const val SILENT_CHANNEL = "wekit_ring_silent"
     private const val RING_CHANNEL_PREFIX = "wekit_ring_"
 
     private const val PREFS_RULES = "custom_ringtone_rules_v1"
@@ -141,6 +140,14 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
         val scopeNames: List<String> = emptyList(),
         val mode: RuleMode = RuleMode.RINGTONE,
         val soundUri: String = "",
+        /**
+         * 规则专属通知渠道 id。
+         *
+         * Android 不允许修改已创建渠道的声音，删除后用同名 id 重建也会被系统保留的删除记录挡住
+         * （表现为通知回落到微信默认提示音）。因此每次设置规则都分配一个全新 id，旧渠道不删除。
+         * 旧数据该字段为空，首次使用时自动分配。
+         */
+        val channelId: String = "",
     ) : java.io.Serializable
 
     // 从通知里解析出的消息正文（去除群聊「发送者: 」前缀），供关键词匹配
@@ -231,9 +238,7 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
     // ─── Hook ────────────────────────────────────────────────────────────────
 
     override fun onEnable() {
-        runCatching { ensureSilentChannel() }
-            .onFailure { WeLogger.e(TAG, "create silent channel failed", it) }
-
+        // 渠道按需在命中规则时创建：旧版预建固定 id 的渠道一旦被用户改过声音就无法修复
         runCatching {
             methodDealNotify.hookBefore {
                 val talker = args.getOrNull(1) as? String
@@ -347,12 +352,7 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
      * @return 实际使用的渠道 id，失败返回 null
      */
     private fun applyRule(rule: RingtoneRule, setChannel: (String) -> Unit): String? {
-        val channelId = when (rule.mode) {
-            RuleMode.SILENT -> if (ensureSilentChannel()) SILENT_CHANNEL else null
-            RuleMode.RINGTONE -> {
-                if (rule.soundUri.isBlank()) null else ensureRingtoneChannel(rule.soundUri)
-            }
-        }
+        val channelId = ensureChannelForRule(rule)
         // 渠道没建成就不能改道：指向不存在的渠道会导致通知被系统直接丢弃
         if (channelId.isNullOrBlank()) {
             WeLogger.w(TAG, "channel unavailable for rule ${rule.id}, skip reroute")
@@ -399,55 +399,64 @@ object CustomNotificationRingtone : ClickableFeature(), IResolveDex {
 
     // ─── 私有通知渠道 ─────────────────────────────────────────────────────────
 
-    /** @return 渠道是否可用（不可用则不能改道，否则通知会被系统丢弃） */
-    private fun ensureSilentChannel(): Boolean {
-        return runCatching {
-            val nm = HostInfo.application.getSystemService<NotificationManager>()
-            if (nm.getNotificationChannel(SILENT_CHANNEL) != null) return@runCatching true
-            val ch = NotificationChannel(
-                SILENT_CHANNEL, "WCX 静音通知", NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                setSound(null, null)
-                enableVibration(false)
-                vibrationPattern = longArrayOf()
-                setShowBadge(true)
-            }
-            nm.createNotificationChannel(ch)
-            true
-        }.onFailure { WeLogger.e(TAG, "create silent channel failed", it) }.getOrDefault(false)
-    }
+    /**
+     * 为规则准备一个声音确实正确的私有渠道。
+     *
+     * 踩过的坑（v312 真机实证）：渠道被用户/系统在设置里改过声音，或被删除后同名 id 无法重建
+     * （Android 会保留已删除 id），通知指定该渠道时系统会静默回落到微信默认提示音。
+     * 这里不再删除任何渠道：发现现有渠道失效就分配一个全新 id 并写回规则，下次直接复用。
+     */
+    private fun ensureChannelForRule(rule: RingtoneRule): String? {
+        val nm = runCatching { HostInfo.application.getSystemService<NotificationManager>() }.getOrNull()
+            ?: return null
+        val desiredUri = if (rule.mode == RuleMode.RINGTONE && rule.soundUri.isNotBlank()) {
+            Uri.parse(rule.soundUri)
+        } else null
+        val existing = rule.channelId.takeIf { it.isNotBlank() }
+            ?.let { id -> runCatching { nm.getNotificationChannel(id) }.getOrNull() }
+        val stillValid = when (rule.mode) {
+            RuleMode.SILENT -> existing != null && existing.sound == null &&
+                    existing.importance <= NotificationManager.IMPORTANCE_LOW
+            RuleMode.RINGTONE -> desiredUri != null && existing != null && existing.sound == desiredUri
+        }
+        if (stillValid) return rule.channelId
 
-    /** 每个自定义铃声 URI 对应一个固定渠道 id；渠道首次创建后声音不再变化（系统限制），
-     *  换铃声即换渠道 id，从而在不动微信原渠道的前提下实现任意铃声切换。
-     *  @return 渠道 id；创建失败返回 null（调用方应放弃改道） */
-    private fun ensureRingtoneChannel(soundUri: String): String? {
-        val id = "$RING_CHANNEL_PREFIX${soundUri.hashCode().and(0x7fffffff)}"
-        val uri = Uri.parse(soundUri)
-        return runCatching {
-            val nm = HostInfo.application.getSystemService<NotificationManager>()
-            val existing = nm.getNotificationChannel(id)
-            if (existing != null) {
-                // 渠道已存在且声音一致 → 直接复用
-                if (existing.sound == uri) return@runCatching id
-                // 声音变了（铃声文件被同名覆盖）：系统不允许更新已建渠道的声音，只能删了重建
-                runCatching { nm.deleteNotificationChannel(id) }
-                    .onFailure { WeLogger.w(TAG, "delete stale ringtone channel $id failed: ${it.message}") }
-            }
-            val ch = NotificationChannel(id, ringtoneChannelName(soundUri), NotificationManager.IMPORTANCE_HIGH)
-                .apply {
+        val newId = when (rule.mode) {
+            RuleMode.SILENT -> "wekit_silent_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
+            RuleMode.RINGTONE -> "$RING_CHANNEL_PREFIX${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
+        }
+        val created = runCatching {
+            NotificationChannel(
+                newId,
+                if (rule.mode == RuleMode.SILENT) "WCX 静音通知" else ringtoneChannelName(rule.soundUri),
+                if (rule.mode == RuleMode.SILENT) NotificationManager.IMPORTANCE_LOW
+                else NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                if (desiredUri == null) {
+                    setSound(null, null)
+                    enableVibration(false)
+                    vibrationPattern = longArrayOf()
+                } else {
                     setSound(
-                        uri,
+                        desiredUri,
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build()
                     )
                     enableVibration(true)
-                    setShowBadge(true)
                 }
-            nm.createNotificationChannel(ch)
-            id
-        }.onFailure { WeLogger.e(TAG, "create ringtone channel failed: $id", it) }.getOrNull()
+                setShowBadge(true)
+            }.let { nm.createNotificationChannel(it); true }
+        }.onFailure { WeLogger.e(TAG, "create ringtone channel failed: $newId", it) }
+            .getOrDefault(false)
+        if (!created) return null
+
+        // 持久化新渠道 id：只在渠道失效时写一次，避免每条通知都重建
+        val updated = rule.copy(channelId = newId)
+        rules = rules.map { if (it.id == rule.id) updated else it }
+        WeLogger.i(TAG, "channel refreshed for ${rule.id}: $newId (mode=${rule.mode})")
+        return newId
     }
 
     /** 把铃声 URI 的读权限授予微信进程，尽量保证系统播放端能访问到该音频。 */

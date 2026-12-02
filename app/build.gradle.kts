@@ -47,8 +47,8 @@ android {
         // 版本号单一数据源：CI（.github/workflows/ci.yml）直接读取此处，
         // 发版时只需在此递增 versionCode / versionName
         // 本地发版序列自增（代码基线已升级到上游 v348）
-        versionCode = 312
-        versionName = "v312"
+        versionCode = 313
+        versionName = "v313"
 
         buildConfigField("String", "COMMIT_HASH", "\"${gitHash}\"")
         buildConfigField("String", "TAG", "\"WCX\"")

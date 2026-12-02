@@ -156,14 +156,32 @@ object MomentsNotification : ClickableFeature(),
         conflictAlgorithm: Int
     ) = process(table, values)
 
+    /** 诊断日志节流：避免每写一条朋友圈就刷屏。 */
+    private val diagCounter = java.util.concurrent.atomic.AtomicLong(0)
+
     private fun process(table: String, values: ContentValues) {
         if (table != "SnsInfo") return
-        val owner = values.getAsString("userName")?.trim().orEmpty()
+        // 微信不同版本/不同写入路径的字段名不完全一致，逐个兼容
+        val owner = listOf("userName", "field_username", "username")
+            .firstNotNullOfOrNull { key -> values.getAsString(key)?.trim()?.takeIf { it.isNotBlank() } }
+            .orEmpty()
         if (owner.isBlank()) return
+        val sourceType = values.getAsInteger("sourceType") ?: 0
+        // bit 1 才是删除/隐藏标记；正常动态的 sourceType 可能是 0/2/8/10 等多种值，
+        // 旧版用 `!= 0` 过滤会把大量新动态直接丢掉（这正是"通知没来"的嫌疑点）。
+        if (sourceType and 2 != 0) return
+        val snsId = values.getAsLong("snsId")
+            ?: values.getAsLong("field_snsId")
+            ?: values.getAsString("snsId")?.toLongOrNull()
+            ?: return
+        if (diagCounter.incrementAndGet() % 20L == 1L) {
+            WeLogger.i(
+                TAG,
+                "SnsInfo write: owner=$owner sourceType=$sourceType snsId=$snsId " +
+                        "watched=${targets.size} matched=${targets.any { it.wxId == owner }}"
+            )
+        }
         val target = targets.firstOrNull { it.wxId == owner } ?: return
-        // sourceType != 0 是删除/撤回等事件，不当作新动态
-        if ((values.getAsInteger("sourceType") ?: 0) != 0) return
-        val snsId = values.getAsLong("snsId") ?: return
 
         thread(name = "MomentsNotifyThread") {
             runCatching {
@@ -248,6 +266,24 @@ object MomentsNotification : ClickableFeature(),
         runCatching {
             sendNotification(WatchedTarget("", "测试好友"), -1L, "这是一条测试通知，点「我知道了」表示你已确认收到。")
         }.onFailure { WeLogger.e(TAG, "send test notification failed", it) }
+    }
+
+    /**
+     * 模拟某个已配置好友发朋友圈：直接走通知发送链路（不依赖微信数据库写入）。
+     * 装好后先点它，能收到带「我知道了」的通知即说明通知侧正常；若真实动态仍不通知，
+     * 问题一定在数据库监听侧，看日志里的 `SnsInfo write:` 即可定位。
+     */
+    fun simulateFriendPost() {
+        val target = targets.firstOrNull()
+            ?: WatchedTarget("", "模拟好友")
+        runCatching {
+            sendNotification(
+                target,
+                -System.currentTimeMillis(),
+                "这是一条模拟朋友圈动态，用于验证通知与确认按钮是否正常。"
+            )
+            WeLogger.i(TAG, "simulated friend post for ${target.wxId}")
+        }.onFailure { WeLogger.e(TAG, "simulate friend post failed", it) }
     }
 
     // ─── 用户确认 ────────────────────────────────────────────────────────────
@@ -364,6 +400,15 @@ private fun MomentsNotifyDialog(onDismiss: () -> Unit) {
                         onClick = { feature.sendTestNotification() },
                         modifier = Modifier.weight(1f)
                     ) { Text("测试通知") }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { feature.simulateFriendPost() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("模拟好友发朋友圈（验证通知链路）") }
                 }
 
                 if (contacts.isEmpty()) {
